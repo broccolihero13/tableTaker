@@ -35,25 +35,678 @@ const setTextareaValue = (textarea, value) => {
   textarea.dispatchEvent(new Event("change", { bubbles: true }));
 };
 
+let lastContextMenuTarget = null;
+
+if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+  document.addEventListener(
+    "contextmenu",
+    (event) => {
+      const rawTarget =
+        (typeof event.composedPath === "function" && event.composedPath()[0]) || event.target;
+      if (!rawTarget) {
+        lastContextMenuTarget = null;
+        return;
+      }
+      lastContextMenuTarget = rawTarget.nodeType === 1 ? rawTarget : rawTarget.parentElement;
+    },
+    true
+  );
+}
+
 browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.action === "activate") {
     activateTables();
   } else if (message.action === "deactivate") {
     deactivateTables();
+  } else if (message.action === "exportContextMenuTable") {
+    const exported = exportTableFromContextMenu();
+    if (typeof sendResponse === "function") {
+      sendResponse({ exported });
+    }
   }
 });
 
 browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.action === "checkButtons") {
-    const tables  = document.querySelectorAll("table");
+    const tables = findTables();
+    const wrappers = document.querySelectorAll(".ext-table-wrapper");
     const buttons = document.querySelectorAll(".csv-download-button");
     const hasTables = tables.length > 0;
-    const ok = hasTables && buttons.length === tables.length;
+    const ok = hasTables && wrappers.length === tables.length && buttons.length > 0;
 
     sendResponse({ hasTables, buttonsStillAttached: ok });
   }
 });
 
+const IGNORE_TAGS = new Set(["SCRIPT", "STYLE", "TEMPLATE", "NOSCRIPT", "LINK", "META", "BR", "HR"]);
+const LANDMARK_SELECTOR = "table, nav, header, footer, main, aside";
+
+const getComputedStyleSafe = (el) => {
+  if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+    try {
+      return window.getComputedStyle(el);
+    } catch (_) {
+      return el.style || {};
+    }
+  }
+  return el.style || {};
+};
+
+const isElementHidden = (el) => {
+  if (!el || el.nodeType !== 1) return true;
+  if (IGNORE_TAGS.has(el.tagName)) return true;
+  if (
+    el.classList.contains("csv-download-button") ||
+    el.classList.contains("csv-upload-button") ||
+    el.id === "grid-genie-banner" ||
+    el.id === "jsonDownloadModal" ||
+    el.id === "csvUploadModal" ||
+    el.id === "csv-upload-toast"
+  ) {
+    return true;
+  }
+  if (el.hidden || el.getAttribute("aria-hidden") === "true") return true;
+  const style = getComputedStyleSafe(el);
+  if (style.display === "none" || style.visibility === "hidden") return true;
+  return false;
+};
+
+const getVisibleChildren = (el) => {
+  if (!el || !el.children) return [];
+  return Array.from(el.children).filter((child) => !isElementHidden(child));
+};
+
+/**
+ * Splits a CSS Grid track list into top-level tokens while respecting parentheses,
+ * and counts the number of columns defined by grid-template-columns.
+ */
+const parseGridColumnCount = (gridTemplateColumns) => {
+  if (!gridTemplateColumns || typeof gridTemplateColumns !== "string") return 0;
+  const cleaned = gridTemplateColumns.replace(/\[[^\]]*\]/g, " ").trim();
+  if (!cleaned || cleaned === "none" || cleaned === "subgrid" || cleaned === "inherit" || cleaned === "initial") {
+    return 0;
+  }
+
+  const tokens = [];
+  let current = "";
+  let depth = 0;
+
+  for (let i = 0; i < cleaned.length; i++) {
+    const ch = cleaned[i];
+    if (ch === "(") {
+      depth++;
+      current += ch;
+    } else if (ch === ")") {
+      depth = Math.max(0, depth - 1);
+      current += ch;
+    } else if (/\s/.test(ch) && depth === 0) {
+      if (current) {
+        tokens.push(current);
+        current = "";
+      }
+    } else {
+      current += ch;
+    }
+  }
+  if (current) tokens.push(current);
+
+  let count = 0;
+  for (const token of tokens) {
+    const repeatMatch = token.match(/^repeat\(\s*(\d+)\s*,\s*(.+)\)$/i);
+    if (repeatMatch) {
+      const repeatNum = parseInt(repeatMatch[1], 10);
+      const innerCount = parseGridColumnCount(repeatMatch[2]);
+      count += repeatNum * (innerCount > 0 ? innerCount : 1);
+    } else if (/^repeat\(\s*auto-(fit|fill)\s*,/i.test(token)) {
+      return 0;
+    } else {
+      count += 1;
+    }
+  }
+  return count;
+};
+
+const hasWrappingFlexItems = (rowEl, cells) => {
+  if (typeof rowEl.getBoundingClientRect !== "function" || cells.length < 2) return false;
+  const firstRect = cells[0].getBoundingClientRect();
+  const lastRect = cells[cells.length - 1].getBoundingClientRect();
+  if (firstRect.height > 0 && lastRect.height > 0 && lastRect.top > firstRect.bottom - 2) {
+    return true;
+  }
+  return false;
+};
+
+/**
+ * Returns the cell elements of a candidate row element if it lays out children horizontally
+ * (via ARIA role="row", CSS Flexbox row, CSS Grid single-row, or CSS display: table-row).
+ */
+const getRowCells = (rowEl, parentIsGrid = false, parentGridCols = 0) => {
+  if (!rowEl || isElementHidden(rowEl) || rowEl.tagName === "TABLE") return null;
+
+  const role = (rowEl.getAttribute("role") || "").toLowerCase();
+  const style = getComputedStyleSafe(rowEl);
+  const display = (style.display || "").toLowerCase();
+  const flexDir = (style.flexDirection || "").toLowerCase();
+  const cells = getVisibleChildren(rowEl);
+
+  if (cells.length < 2) return null;
+
+  if (role === "row") {
+    return cells;
+  }
+
+  if ((display === "flex" || display === "inline-flex") && flexDir !== "column" && flexDir !== "column-reverse") {
+    if ((style.flexWrap || "").toLowerCase() === "wrap" && hasWrappingFlexItems(rowEl, cells)) {
+      return null;
+    }
+    return cells;
+  }
+
+  if (display === "grid" || display === "inline-grid") {
+    const gridAutoFlow = (style.gridAutoFlow || "").toLowerCase();
+    const colCount = parseGridColumnCount(style.gridTemplateColumns);
+    if (colCount >= 2 && cells.length <= colCount) {
+      return cells;
+    }
+    if (gridAutoFlow === "column" && cells.length >= 2) {
+      return cells;
+    }
+    return null;
+  }
+
+  if (display === "table-row") {
+    return cells;
+  }
+
+  if (display === "contents" && parentIsGrid && parentGridCols >= 2 && cells.length === parentGridCols) {
+    return cells;
+  }
+
+  return null;
+};
+
+const isHeaderFakeRow = (cells) => {
+  const hasColumnHeader = cells.some((c) => {
+    const role = (c.getAttribute("role") || "").toLowerCase();
+    return role === "columnheader" || role === "rowheader";
+  });
+  const hasDataCell = cells.some((c) => {
+    const role = (c.getAttribute("role") || "").toLowerCase();
+    return role === "cell" || role === "gridcell";
+  });
+  return hasColumnHeader && !hasDataCell;
+};
+
+const cellHasFormControl = (cell) => Boolean(cell.querySelector("input, textarea, select, [role='checkbox']"));
+
+const extractCellValue = (cell) => {
+  const input = cell.querySelector("input");
+  const textarea = cell.querySelector("textarea");
+  const select = cell.querySelector("select");
+
+  if (input) {
+    if (input.type === "checkbox") {
+      return input.checked ? "Yes" : "No";
+    }
+    return input.value;
+  }
+
+  if (textarea) {
+    return textarea.value;
+  }
+
+  if (select) {
+    return select.options[select.selectedIndex]?.text || select.value || "";
+  }
+
+  const text = (cell.innerText || cell.textContent || "").replace(/\s*\n\s*/g, " ").trim();
+  if (text) return text;
+
+  const ariaCheckbox = cell.matches("[role='checkbox']")
+    ? cell
+    : cell.querySelector("[role='checkbox']");
+  if (ariaCheckbox && ariaCheckbox.hasAttribute("aria-checked")) {
+    return ariaCheckbox.getAttribute("aria-checked") === "true" ? "Yes" : "No";
+  }
+
+  const divEl = cell.querySelector("div");
+  const divText = divEl ? (divEl.innerText || divEl.textContent || "").trim() : "";
+  return divText || "";
+};
+
+const isPureButtonCell = (cell) => {
+  if (cell.tagName === "BUTTON") return true;
+  const btn = cell.querySelector("button");
+  if (!btn) return false;
+  const cellText = (cell.innerText || cell.textContent || "").trim();
+  const btnText = (btn.innerText || btn.textContent || "").trim();
+  return cellText === btnText && !cellHasFormControl(cell);
+};
+
+const hasHorizontalRowGeometry = (rows) => {
+  const multiCellRow = rows.find((r) => r.cells && r.cells.length >= 2);
+  if (!multiCellRow || typeof multiCellRow.cells[0]?.getBoundingClientRect !== "function") {
+    return true;
+  }
+  const r0 = multiCellRow.cells[0].getBoundingClientRect();
+  const r1 = multiCellRow.cells[1].getBoundingClientRect();
+  if (r0.width === 0 || r1.width === 0 || r0.height === 0 || r1.height === 0) {
+    return true; // JSDOM or unlaid-out environment
+  }
+  // Cells in the first row should be side-by-side rather than stacked vertically
+  const sideBySide = r1.left >= r0.left + r0.width * 0.5 || r0.left >= r1.left + r1.width * 0.5;
+  return sideBySide;
+};
+
+/**
+ * Validates that candidate rows form a genuine data table rather than a navbar,
+ * sidebar menu, button toolbar, or multi-column page layout.
+ */
+const validateFakeTable = (rows, container, { isFlatGrid = false, colCount: explicitColCount = 0 } = {}) => {
+  if (!rows || rows.length < 2) return false;
+
+  const colCount = explicitColCount || Math.max(...rows.map((r) => r.cells.length));
+  if (colCount < 2) return false;
+
+  const containerRole = (container.getAttribute("role") || "").toLowerCase();
+  const isExplicitAriaTable =
+    containerRole === "table" || containerRole === "grid" || containerRole === "treegrid";
+
+  let nonEmptyCells = 0;
+  let buttonOnlyCells = 0;
+  let cardLikeCells = 0;
+  let totalBlockCount = 0;
+  let totalTextLen = 0;
+  let totalCells = 0;
+  const columnHasContent = new Array(colCount).fill(false);
+
+  for (const row of rows) {
+    let colCursor = 0;
+    for (let c = 0; c < row.cells.length; c++) {
+      const cell = row.cells[c];
+      const cellStart =
+        Array.isArray(row.colOffsets) && typeof row.colOffsets[c] === "number"
+          ? row.colOffsets[c]
+          : colCursor;
+      const cellSpan =
+        Array.isArray(row.colSpans) && typeof row.colSpans[c] === "number" ? row.colSpans[c] : 1;
+      colCursor = cellStart + cellSpan;
+
+      totalCells++;
+
+      if (cell.querySelector(LANDMARK_SELECTOR)) {
+        return false;
+      }
+
+      const val = extractCellValue(cell);
+      const hasControl = cellHasFormControl(cell);
+      if (val !== "" || hasControl) {
+        nonEmptyCells++;
+        for (let k = cellStart; k < Math.min(colCount, cellStart + cellSpan); k++) {
+          columnHasContent[k] = true;
+        }
+      }
+
+      totalTextLen += val.length;
+
+      if (isPureButtonCell(cell)) {
+        buttonOnlyCells++;
+      }
+
+      if (!isExplicitAriaTable) {
+        const blockCount = cell.querySelectorAll("p, ul, ol, h1, h2, h3, h4, h5, h6, article, section").length;
+        totalBlockCount += blockCount;
+        if (isFlatGrid) {
+          const hasMediaOrHeading = cell.querySelector("img, picture, video, h1, h2, h3, h4, h5, h6");
+          if (hasMediaOrHeading || cell.querySelectorAll("*").length > 6) {
+            cardLikeCells++;
+          }
+        }
+      }
+    }
+  }
+
+  if (nonEmptyCells === 0) return false;
+
+  const activeContentCols = columnHasContent.filter(Boolean).length;
+  if (activeContentCols < 2) return false;
+
+  if (!isExplicitAriaTable) {
+    if (buttonOnlyCells === totalCells) return false;
+    if (totalBlockCount / totalCells > 2) return false;
+    if (totalTextLen / totalCells > 500) return false;
+    if (isFlatGrid && cardLikeCells / totalCells >= 0.5) return false;
+  }
+
+  if (!hasHorizontalRowGeometry(rows)) return false;
+
+  return true;
+};
+
+const isEligibleFakeTableContainer = (container) => {
+  if (!container || container === document.body || container === document.documentElement) return false;
+  if (container.classList.contains("ext-table-wrapper")) return false;
+  if (isElementHidden(container)) return false;
+  if (container.closest("table, nav")) return false;
+  if (container.querySelector("table")) return false;
+  return true;
+};
+
+const collectMatchingRowList = (elements, parentIsGrid, parentGridCols) => {
+  const candidates = [];
+  const countFreq = new Map();
+
+  for (const el of elements) {
+    const cells = getRowCells(el, parentIsGrid, parentGridCols);
+    if (cells) {
+      candidates.push({ element: el, cells, isHeader: isHeaderFakeRow(cells) });
+      countFreq.set(cells.length, (countFreq.get(cells.length) || 0) + 1);
+    } else {
+      candidates.push({ element: el, cells: null, isHeader: false });
+    }
+  }
+
+  let dominantCols = 0;
+  let maxFreq = 0;
+  for (const [cols, freq] of countFreq.entries()) {
+    if (freq > maxFreq) {
+      maxFreq = freq;
+      dominantCols = cols;
+    }
+  }
+
+  if (dominantCols < 2 || maxFreq === 0) {
+    return { rows: [], totalChildren: elements.length, dominantCols: 0 };
+  }
+
+  const matchingRows = candidates.filter((c) => c.cells && c.cells.length === dominantCols);
+  return { rows: matchingRows, totalChildren: elements.length, dominantCols };
+};
+
+const isTolerableRowGroupRemainder = (elements, matchingRows) => {
+  const diff = elements.length - matchingRows.length;
+  if (diff === 0) return true;
+  if (matchingRows.length / elements.length >= 0.75) return true;
+  if (diff === 1 && matchingRows.length >= 2) {
+    const matchingSet = new Set(matchingRows.map((r) => r.element));
+    const nonMatching = elements.find((el) => !matchingSet.has(el));
+    if (nonMatching && getVisibleChildren(nonMatching).length <= 1) {
+      return true;
+    }
+  }
+  return false;
+};
+
+const extractRowBasedStructure = (container) => {
+  if (!isEligibleFakeTableContainer(container)) return null;
+
+  const directChildren = getVisibleChildren(container);
+  if (directChildren.length < 2) return null;
+
+  const containerStyle = getComputedStyleSafe(container);
+  const cDisplay = (containerStyle.display || "").toLowerCase();
+  const parentIsGrid = cDisplay === "grid" || cDisplay === "inline-grid";
+  const parentGridCols = parentIsGrid ? parseGridColumnCount(containerStyle.gridTemplateColumns) : 0;
+
+  // 1. Check direct children as rows
+  const directResult = collectMatchingRowList(directChildren, parentIsGrid, parentGridCols);
+  if (directResult.rows.length >= 2 && isTolerableRowGroupRemainder(directChildren, directResult.rows)) {
+    if (validateFakeTable(directResult.rows, container)) {
+      return {
+        type: "row-based",
+        colCount: directResult.dominantCols,
+        rows: directResult.rows,
+        rowgroupChildren: new Set(),
+      };
+    }
+  }
+
+  // 2. Check 1-level rowgroup containers (e.g. header wrapper + body wrapper, or role="rowgroup")
+  if (directChildren.length >= 2 && directChildren.length <= 4) {
+    const allGroupsRows = [];
+    const groupSet = new Set();
+    let sharedCols = null;
+    let validGroups = true;
+
+    for (const child of directChildren) {
+      const childChildren = getVisibleChildren(child);
+      if (childChildren.length === 0) continue;
+
+      const childStyle = getComputedStyleSafe(child);
+      const childDisplay = (childStyle.display || "").toLowerCase();
+      const childIsGrid = childDisplay === "grid" || childDisplay === "inline-grid";
+      const childGridCols = childIsGrid ? parseGridColumnCount(childStyle.gridTemplateColumns) : 0;
+
+      const groupRes = collectMatchingRowList(childChildren, childIsGrid, childGridCols);
+      if (groupRes.rows.length === 0) {
+        validGroups = false;
+        break;
+      }
+      if (sharedCols === null) {
+        sharedCols = groupRes.dominantCols;
+      } else if (groupRes.dominantCols !== sharedCols) {
+        validGroups = false;
+        break;
+      }
+
+      const nonMatchDiff = childChildren.length - groupRes.rows.length;
+      if (nonMatchDiff > 1 && groupRes.rows.length / childChildren.length < 0.75) {
+        validGroups = false;
+        break;
+      }
+
+      groupSet.add(child);
+      allGroupsRows.push(...groupRes.rows);
+    }
+
+    if (validGroups && groupSet.size >= 2 && allGroupsRows.length >= 2) {
+      if (validateFakeTable(allGroupsRows, container)) {
+        return {
+          type: "row-based",
+          colCount: sharedCols,
+          rows: allGroupsRows,
+          rowgroupChildren: groupSet,
+        };
+      }
+    }
+  }
+
+  return null;
+};
+
+const parseGridLineToken = (token, colCount) => {
+  if (!token) return null;
+  const trimmed = token.trim();
+  if (!trimmed || trimmed.toLowerCase() === "auto") return null;
+  const match = trimmed.match(/^(-?\d+)$/);
+  if (!match) return null;
+  const num = parseInt(match[1], 10);
+  if (num > 0) return num;
+  if (num < 0) return Math.max(1, colCount + 2 + num);
+  return null;
+};
+
+const parseGridSpanToken = (token) => {
+  if (!token) return null;
+  const match = token.trim().match(/^span\s+(\d+)$/i);
+  return match ? parseInt(match[1], 10) : null;
+};
+
+/**
+ * Resolves a CSS Grid child's 1-based column start (if explicit) and column span.
+ */
+const parseGridItemColPlacement = (cell, colCount) => {
+  const style = getComputedStyleSafe(cell);
+  let startToken = (style.gridColumnStart || "").trim();
+  let endToken = (style.gridColumnEnd || "").trim();
+
+  if (
+    (!startToken || startToken === "auto") &&
+    (!endToken || endToken === "auto") &&
+    style.gridColumn
+  ) {
+    const parts = String(style.gridColumn).split("/");
+    startToken = (parts[0] || "").trim();
+    endToken = (parts[1] || "").trim();
+  }
+
+  const startSpan = parseGridSpanToken(startToken);
+  const endSpan = parseGridSpanToken(endToken);
+  const startLine = parseGridLineToken(startToken, colCount);
+  const endLine = parseGridLineToken(endToken, colCount);
+
+  let colSpan = 1;
+  if (startLine !== null && endLine !== null) {
+    colSpan = Math.max(1, Math.abs(endLine - startLine));
+  } else if (startSpan !== null) {
+    colSpan = startSpan;
+  } else if (endSpan !== null) {
+    colSpan = endSpan;
+  }
+  colSpan = Math.min(colCount, Math.max(1, colSpan));
+
+  let colStart = null;
+  if (startLine !== null && endLine !== null) {
+    colStart = Math.min(startLine, endLine);
+  } else if (startLine !== null) {
+    colStart = startLine;
+  } else if (endLine !== null) {
+    colStart = Math.max(1, endLine - colSpan);
+  }
+
+  return { colStart, colSpan };
+};
+
+const extractFlatGridStructure = (container) => {
+  if (!isEligibleFakeTableContainer(container)) return null;
+
+  const style = getComputedStyleSafe(container);
+  const display = (style.display || "").toLowerCase();
+  if (display !== "grid" && display !== "inline-grid") return null;
+
+  const colCount = parseGridColumnCount(style.gridTemplateColumns);
+  if (colCount < 2) return null;
+
+  const children = getVisibleChildren(container);
+  if (children.length < 2) return null;
+
+  const rows = [];
+  let currentCells = [];
+  let currentOffsets = [];
+  let currentSpans = [];
+  let currentCol = 0;
+
+  const commitRow = () => {
+    rows.push({
+      element: null,
+      cells: currentCells,
+      colOffsets: currentOffsets,
+      colSpans: currentSpans,
+      isHeader: isHeaderFakeRow(currentCells),
+    });
+    currentCells = [];
+    currentOffsets = [];
+    currentSpans = [];
+    currentCol = 0;
+  };
+
+  for (const child of children) {
+    const { colStart, colSpan } = parseGridItemColPlacement(child, colCount);
+    const targetCol = colStart !== null ? Math.min(colCount - 1, Math.max(0, colStart - 1)) : null;
+
+    if (targetCol !== null) {
+      if (currentCells.length > 0 && (targetCol < currentCol || targetCol + colSpan > colCount)) {
+        if (currentCol !== colCount) return null;
+        commitRow();
+      }
+      currentCells.push(child);
+      currentOffsets.push(targetCol);
+      currentSpans.push(colSpan);
+      currentCol = Math.min(colCount, targetCol + colSpan);
+    } else {
+      if (currentCells.length > 0 && currentCol + colSpan > colCount) {
+        if (currentCol !== colCount) return null;
+        commitRow();
+      }
+      currentCells.push(child);
+      currentOffsets.push(currentCol);
+      currentSpans.push(colSpan);
+      currentCol += colSpan;
+    }
+
+    if (currentCol >= colCount) {
+      commitRow();
+    }
+  }
+
+  if (currentCells.length > 0 || rows.length < 2) return null;
+
+  if (!validateFakeTable(rows, container, { isFlatGrid: true, colCount })) return null;
+
+  return {
+    type: "flat-grid",
+    colCount,
+    rows,
+    rowgroupChildren: new Set(),
+  };
+};
+
+const getFakeTableStructure = (container) => {
+  return extractRowBasedStructure(container) || extractFlatGridStructure(container);
+};
+
+/**
+ * Scans the DOM (or provided root) for CSS Grid / Flexbox div-based fake tables.
+ * Deduplicates nested matches so rowgroup parents supersede body-only children,
+ * while inner tables supersede outer layout grids.
+ */
+const detectFakeTables = (root = document) => {
+  if (!root || typeof root.querySelectorAll !== "function") return [];
+
+  const candidates = Array.from(root.querySelectorAll('div, [role="table"], [role="grid"], [role="treegrid"]'));
+  const detected = [];
+
+  for (const el of candidates) {
+    const structure = getFakeTableStructure(el);
+    if (structure) {
+      detected.push({ element: el, structure });
+    }
+  }
+
+  const kept = detected.filter((item) => {
+    for (const other of detected) {
+      if (other === item) continue;
+      // If `other` is an ancestor of `item`: discard `item` ONLY if `item` is a rowgroup child of `other`
+      if (other.element.contains(item.element)) {
+        if (other.structure.rowgroupChildren && other.structure.rowgroupChildren.has(item.element)) {
+          return false;
+        }
+      }
+      // If `item` is an ancestor of `other` and `other` is NOT a rowgroup child of `item`:
+      // `item` is a layout wrapper containing a nested table `other`, so discard `item`
+      if (item.element.contains(other.element)) {
+        if (!item.structure.rowgroupChildren || !item.structure.rowgroupChildren.has(other.element)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  });
+
+  return kept.map((item) => item.element);
+};
+
+/**
+ * Returns visible standard HTML <table> elements if present; otherwise falls back
+ * to CSS Grid / Flexbox fake table detection.
+ */
+const findTables = (root = document) => {
+  const nativeTables = Array.from(root.querySelectorAll("table")).filter((t) => !isElementHidden(t));
+  if (nativeTables.length > 0) {
+    return nativeTables;
+  }
+  return detectFakeTables(root);
+};
 
 const onElementRendered = (selector, cb, _attempts, contains = false) => {
   const el = contains
@@ -79,13 +732,13 @@ const onElementRendered = (selector, cb, _attempts, contains = false) => {
   setTimeout(() => onElementRendered(selector, cb, _attempts, contains), 250);
 };
 
-const attachCSVDownloadButtons = () => {
-  const tables = document.querySelectorAll("table");
+const attachCSVDownloadButtons = (tablesArg) => {
+  const tables = tablesArg ? Array.from(tablesArg) : findTables();
   if (!tables.length) {
     return;
   }
 
-  tables.forEach((table, index) => {
+  tables.forEach((table) => {
     // Avoid duplicates
     if (table.dataset.csvButtonAttached) return;
 
@@ -120,6 +773,9 @@ const attachCSVDownloadButtons = () => {
     wrapper.appendChild(btn2);
 
     table.dataset.csvButtonAttached = "true";
+    if (table.tagName !== "TABLE") {
+      table.dataset.gridGenieFakeTable = "true";
+    }
 
     btn.addEventListener("click", () => {
       extractTableAndDownload(table, 'csv');
@@ -137,53 +793,58 @@ function getTableData(table) {
     let data = [];
     let foundHeader = false;
 
-    for (let row of table.rows) {
-      const isHeaderOnly = row.querySelectorAll("td").length === 0 && row.querySelectorAll("th").length > 0;
-      
-      if (isHeaderOnly) {
-        if (foundHeader) {
-          continue; // Skip intermediate header rows
-        } else {
-          foundHeader = true; // Keep the first header row
-        }
-      }
+    if (table && table.tagName === "TABLE" && table.rows) {
+      for (let row of table.rows) {
+        const isHeaderOnly = row.querySelectorAll("td").length === 0 && row.querySelectorAll("th").length > 0;
 
-      let cells = [...row.cells].map((cell) => {
-        const input = cell.querySelector("input");
-        const divText = cell.querySelector("div")?.innerText.trim();
-        const textarea = cell.querySelector("textarea");
-        const select = cell.querySelector("select");
-
-        if (input) {
-          if (input.type === "checkbox") {
-            return input.checked ? 'Yes' : 'No';
+        if (isHeaderOnly) {
+          if (foundHeader) {
+            continue; // Skip intermediate header rows
           } else {
-            return input.value;
+            foundHeader = true; // Keep the first header row
           }
         }
 
-        if (textarea) {
-          return textarea.value;
-        }
+        let cells = [...row.cells].map((cell) => extractCellValue(cell));
+        data.push(cells);
+      }
+      return data;
+    }
 
-        if (select) {
-          return select.options[select.selectedIndex]?.text || select.value || "";
-        }
+    const structure = getFakeTableStructure(table);
+    if (!structure) return data;
 
-        const text = (cell.innerText || cell.textContent || "").replace(/\s*\n\s*/g, " ").trim();
-        return text || divText || "";
-      });
-      data.push(cells);
+    for (const row of structure.rows) {
+      if (row.isHeader) {
+        if (foundHeader) {
+          continue; // Skip intermediate header rows
+        } else {
+          foundHeader = true;
+        }
+      }
+      data.push(row.cells.map((cell) => extractCellValue(cell)));
     }
     return data;
   }
 
   function downloadBlob(content, mime, filename) {
     const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
-    link.href = URL.createObjectURL(blob);
+    link.href = url;
     link.download = filename;
-    link.click();
+    if (document.body) {
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+    } else {
+      link.click();
+    }
+    setTimeout(() => {
+      if (typeof URL.revokeObjectURL === "function") {
+        URL.revokeObjectURL(url);
+      }
+    }, 1000);
   }
 
 
@@ -359,8 +1020,139 @@ const parseCSVLine = (line) => {
   return values;
 }
 
+const populateCell = (cell, rawValue) => {
+  const cellValue = String(rawValue || "").trim().replace(/^"|"$/g, "");
+  const input = cell.querySelector("input");
+  const textarea = cell.querySelector("textarea");
+  const select = cell.querySelector("select");
+
+  if (input) {
+    if (input.type === "checkbox") {
+      const shouldBeChecked =
+        cellValue.toLowerCase() === "true" ||
+        cellValue === "1" ||
+        cellValue.toLowerCase() === "yes";
+
+      if (input.checked !== shouldBeChecked) {
+        input.click();
+      }
+    } else if (input.type === "number") {
+      if (!isNaN(cellValue) && cellValue !== "") {
+        setInputValue(input, cellValue);
+      }
+    } else {
+      setInputValue(input, cellValue);
+    }
+    return;
+  }
+
+  if (textarea) {
+    setTextareaValue(textarea, cellValue);
+    return;
+  }
+
+  if (select) {
+    const options = Array.from(select.options);
+    const matchingOption = options.find((opt) => opt.text.trim() === cellValue || opt.value === cellValue);
+    if (matchingOption) {
+      select.value = matchingOption.value;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    return;
+  }
+
+  const editable = cell.matches('[contenteditable="true"]')
+    ? cell
+    : cell.querySelector('[contenteditable="true"]');
+  if (editable) {
+    editable.textContent = cellValue;
+    editable.dispatchEvent(new Event("input", { bubbles: true }));
+  } else {
+    const div = cell.querySelector("div");
+    const targetCell = div && div.classList.contains("drplt-text") ? div : cell;
+    targetCell.textContent = cellValue;
+  }
+
+  // Visual feedback
+  cell.style.transition = "background-color 0.4s ease";
+  cell.style.backgroundColor = "rgba(76, 175, 80, 0.3)";
+  setTimeout(() => {
+    cell.style.backgroundColor = "";
+  }, 800);
+};
+
+const populateTableWithData = (table, rawRows, useHeaders = true) => {
+  const dataRows = [...rawRows];
+
+  if (table && table.tagName === "TABLE") {
+    const tbody = table.querySelector("tbody") || table;
+
+    if (useHeaders) {
+      const headers = dataRows.shift() || [];
+      const headerRow = table.querySelector("thead") || table.querySelector("tr:has(th)");
+      const headerCells = headerRow ? headerRow.querySelectorAll("th") : [];
+
+      if (headerCells.length > 0) {
+        headerCells.forEach((cell, index) => {
+          if (headers[index]) {
+            cell.textContent = headers[index];
+          }
+        });
+      }
+    }
+
+    const tableRows = [...tbody.querySelectorAll("tr")].filter((row) => {
+      return (
+        row.querySelectorAll("td").length > 0 &&
+        row.querySelectorAll(".drplt-no-border").length < 1
+      );
+    });
+
+    for (let i = 0; i < dataRows.length && i < tableRows.length; i++) {
+      const rowData = dataRows[i];
+      const cells = tableRows[i].querySelectorAll("td");
+      for (let j = 0; j < rowData.length && j < cells.length; j++) {
+        populateCell(cells[j], rowData[j]);
+      }
+    }
+    return;
+  }
+
+  const structure = getFakeTableStructure(table);
+  if (!structure || structure.rows.length === 0) return;
+
+  const hasExplicitHeader = structure.rows[0].isHeader;
+  let bodyRows = structure.rows;
+
+  if (useHeaders) {
+    const headers = dataRows.shift() || [];
+    if (hasExplicitHeader || structure.rows.length > 1) {
+      structure.rows[0].cells.forEach((cell, index) => {
+        if (headers[index]) {
+          cell.textContent = headers[index];
+        }
+      });
+      bodyRows = structure.rows.slice(1);
+    }
+  } else if (hasExplicitHeader) {
+    bodyRows = structure.rows.slice(1);
+  }
+
+  for (let i = 0; i < dataRows.length && i < bodyRows.length; i++) {
+    const rowData = dataRows[i];
+    const cells = bodyRows[i].cells;
+    for (let j = 0; j < rowData.length && j < cells.length; j++) {
+      populateCell(cells[j], rowData[j]);
+    }
+  }
+};
+
 const enableCSVDropOnTable = (table) => {
+  if (!table || table.dataset.csvDropEnabled) return;
   const wrapper = table.closest(".ext-table-wrapper");
+  if (!wrapper) return;
+  table.dataset.csvDropEnabled = "true";
+
   const uploadBtn = wrapper.querySelector(".csv-upload-button");
   const downloadBtn = wrapper.querySelector(".csv-download-button");
 
@@ -458,86 +1250,8 @@ const enableCSVDropOnTable = (table) => {
           if (cols) {
             dataRows = dataRows.map((row) => cols.map((c) => row[c - 1] || ""));
           }
-          
-          const tbody = table.querySelector("tbody") || table;
 
-          if (useHeaders){
-            let headers = dataRows.shift();
-            const headerRow = table.querySelector("thead") || table.querySelector('tr:has(th)');
-            const headerCells = headerRow ? headerRow.querySelectorAll("th") : [];
-  
-            if (headerCells.length > 0) {
-              headerCells.forEach((cell, index) => {
-                if (headers[index]) {
-                  cell.textContent = headers[index];
-                }
-              });
-            }
-          };
-
-          
-          const tableRows = [...tbody.querySelectorAll("tr")].filter((row) => {
-            return (
-              row.querySelectorAll("td").length > 0 &&
-              row.querySelectorAll(".drplt-no-border").length < 1
-            );
-          });
-
-          for (
-            let i = 0;
-            i < dataRows.length && i < tableRows.length;
-            i++
-          ) {
-            const rowData = dataRows[i];
-            const tableRow = tableRows[i];
-            const cells = tableRow.querySelectorAll("td");
-
-            for (let j = 0; j < rowData.length && j < cells.length; j++) {
-              const cellValue = rowData[j].trim().replace(/^"|"$/g, "");
-              const input = cells[j].querySelector("input");
-              const textarea = cells[j].querySelector("textarea");
-              const select = cells[j].querySelector("select");
-
-              if (input) {
-                if (input.type === "checkbox") {
-                  const shouldBeChecked =
-                    cellValue.toLowerCase() === "true" ||
-                    cellValue === "1" ||
-                    cellValue.toLowerCase() === "yes";
-
-                  if (input.checked !== shouldBeChecked) {
-                    input.click();
-                  }
-                } else if (input.type === "number") {
-                  if (!isNaN(cellValue) && cellValue !== "") {
-                    setInputValue(input, cellValue);
-                  }
-                } else {
-                  setInputValue(input, cellValue);
-                }
-              } else if (textarea) {
-                setTextareaValue(textarea, cellValue);
-              } else if (select) {
-                const options = Array.from(select.options);
-                const matchingOption = options.find(opt => opt.text.trim() === cellValue || opt.value === cellValue);
-                if (matchingOption) {
-                  select.value = matchingOption.value;
-                  select.dispatchEvent(new Event("change", { bubbles: true }));
-                }
-              } else {
-                const div = cells[j].querySelector("div");
-                let targetCell = div && div.classList.contains("drplt-text") ? div : cells[j];
-                targetCell.textContent = cellValue;
-                
-                // Visual feedback
-                cells[j].style.transition = "background-color 0.4s ease";
-                cells[j].style.backgroundColor = "rgba(76, 175, 80, 0.3)";
-                setTimeout(() => {
-                  cells[j].style.backgroundColor = "";
-                }, 800);
-              }
-            }
-          }
+          populateTableWithData(table, dataRows, useHeaders);
           showUploadSuccessToast();
         };
       };
@@ -725,25 +1439,42 @@ const parseCSVComplete = (csvText) => {
   return rows;
 };
 
-const handleGoogleSheetsExport = async () => {
+const isGoogleSheetsPage = () =>
+  typeof window !== "undefined" &&
+  window.location &&
+  window.location.hostname === "docs.google.com" &&
+  /\/spreadsheets\/d\//.test(window.location.pathname || "");
+
+const fetchGoogleSheetCSV = async () => {
+  const match = window.location.pathname.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
+  if (!match) throw new Error("Could not find Sheet ID");
+  const sheetId = match[1];
+
+  const urlParams = new URLSearchParams(window.location.search);
+  const hashParams = new URLSearchParams(window.location.hash.replace("#", "?"));
+  const gid = hashParams.get("gid") || urlParams.get("gid") || "0";
+
+  const exportUrl = `https://docs.google.com/spreadsheets/d/${sheetId}/export?format=csv&gid=${gid}`;
+
+  showBanner("Fetching sheet data...", "message");
+  const response = await fetch(exportUrl);
+  if (!response.ok) throw new Error("Failed to fetch sheet data");
+
+  return response.text();
+};
+
+const handleGoogleSheetsExport = async (targetFormat = "json") => {
   try {
-    const match = window.location.pathname.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
-    if (!match) throw new Error("Could not find Sheet ID");
-    const sheetId = match[1];
-    
-    const urlParams = new URLSearchParams(window.location.search);
-    const hashParams = new URLSearchParams(window.location.hash.replace('#', '?'));
-    const gid = hashParams.get('gid') || urlParams.get('gid') || '0';
-    
-    const exportUrl = `https://docs.google.com/spreadsheets/d/${sheetId}/export?format=csv&gid=${gid}`;
-    
-    showBanner("Fetching sheet data...", "message");
-    const response = await fetch(exportUrl);
-    if (!response.ok) throw new Error("Failed to fetch sheet data");
-    
-    const csvText = await response.text();
+    const csvText = await fetchGoogleSheetCSV();
+
+    if (targetFormat === "csv") {
+      downloadBlob(csvText, "text/csv;charset=utf-8;", "sheets-export.csv");
+      showBanner("Exported Google Sheet as CSV!", "success");
+      return;
+    }
+
     const data = parseCSVComplete(csvText);
-    
+
     const modal = createJsonDownloadModal(null);
     document.getElementById("json-confirm").onclick = () => {
       const format = document.querySelector('input[name="json-format"]:checked').value;
@@ -751,10 +1482,129 @@ const handleGoogleSheetsExport = async () => {
       downloadBlob(jsonContent, "application/json;charset=utf-8;", "sheets-export.json");
       modal.remove();
     };
-  } catch(e) {
+  } catch (e) {
     console.error(e);
     showBanner("Failed to export Google Sheet: " + e.message, "error");
   }
+};
+
+/**
+ * Resolves the specific native <table> or Grid/Flexbox/ARIA fake table
+ * containing `target` (typically the element from a `contextmenu` event).
+ */
+const findTableFromElement = (target) => {
+  if (!target) return null;
+  const el = target.nodeType === 1 ? target : target.parentElement;
+  if (!el || typeof el.closest !== "function") return null;
+
+  // If the user right-clicked one of Grid Genie's overlay buttons, resolve its wrapped table
+  if (el.closest(".csv-download-button, .csv-upload-button")) {
+    const btnWrapper = el.closest(".ext-table-wrapper");
+    if (btnWrapper) {
+      const wrapped = btnWrapper.querySelector("table, [data-grid-genie-fake-table='true']");
+      if (wrapped && !isElementHidden(wrapped)) {
+        return wrapped;
+      }
+    }
+    return null;
+  }
+
+  let nativeCandidate = el.closest("table");
+  while (nativeCandidate) {
+    if (!isElementHidden(nativeCandidate)) {
+      return nativeCandidate;
+    }
+    nativeCandidate = nativeCandidate.parentElement
+      ? nativeCandidate.parentElement.closest("table")
+      : null;
+  }
+
+  const wrapper = el.closest(".ext-table-wrapper");
+  if (wrapper) {
+    const wrapped = wrapper.querySelector("table, [data-grid-genie-fake-table='true']");
+    if (wrapped && !isElementHidden(wrapped)) {
+      return wrapped;
+    }
+  }
+
+  const fakeMatches = [];
+  let cursor = el;
+  while (cursor && cursor !== document.body && cursor !== document.documentElement) {
+    if (
+      typeof cursor.matches === "function" &&
+      cursor.matches('div, [role="table"], [role="grid"], [role="treegrid"]')
+    ) {
+      const structure = getFakeTableStructure(cursor);
+      if (structure) {
+        fakeMatches.push({ element: cursor, structure });
+      }
+    }
+    cursor = cursor.parentElement;
+  }
+
+  if (fakeMatches.length > 0) {
+    let best = fakeMatches[0];
+    for (let i = 1; i < fakeMatches.length; i++) {
+      const outer = fakeMatches[i];
+      if (outer.structure.rowgroupChildren && outer.structure.rowgroupChildren.has(best.element)) {
+        best = outer;
+      }
+    }
+    return best.element;
+  }
+
+  return null;
+};
+
+/**
+ * Exports the table targeted by the most recent right-click context menu event as CSV.
+ */
+const exportTableFromContextMenu = (targetArg = lastContextMenuTarget) => {
+  if (isGoogleSheetsPage()) {
+    handleGoogleSheetsExport("csv");
+    return true;
+  }
+
+  if (!targetArg || (typeof document !== "undefined" && !document.contains(targetArg))) {
+    showBanner("No table found at the clicked location. Right-click directly on a table.", "error");
+    return false;
+  }
+
+  const table = findTableFromElement(targetArg);
+  if (!table) {
+    showBanner("No table found at the clicked location. Right-click directly on a table.", "error");
+    return false;
+  }
+
+  try {
+    const data = getTableData(table) || [];
+    if (data.length === 0) {
+      showBanner("The selected table has no data to export.", "error");
+      return false;
+    }
+
+    const csvContent = formatAsCSV(data);
+    downloadBlob(csvContent, "text/csv;charset=utf-8;", "table-export.csv");
+    showBanner("Exported table as CSV!", "success");
+    return true;
+  } catch (error) {
+    console.error("Grid Genie Context Menu Export Error:", error);
+    showBanner("Failed to export table. Check console for details.", "error");
+    return false;
+  }
+};
+
+const onTablesRendered = (cb, _attempts = 0) => {
+  const tables = findTables();
+  if (tables.length > 0) return cb(tables);
+  if (_attempts === 1) {
+    showBanner("Searching for tables on this page.", "message");
+  }
+  if (_attempts >= 15) {
+    showBanner("No tables found on this page.", "error");
+    return;
+  }
+  setTimeout(() => onTablesRendered(cb, _attempts + 1), 250);
 };
 
 const activateTables = () => {
@@ -764,25 +1614,26 @@ const activateTables = () => {
   }
 
   setTimeout(() => {
-    onElementRendered("table", (el) => {
-      attachCSVDownloadButtons();
-      let tables = document.querySelectorAll("table")
+    onTablesRendered((tables) => {
+      attachCSVDownloadButtons(tables);
       tables.forEach((table) => {
         enableCSVDropOnTable(table);
       });
       showBanner(`Activated ${tables.length} table(s)`, "success");
     });
   }, 500);
-}
+};
 
 const deactivateTables = () => {
-  const tables = document.querySelectorAll("table");
+  const tables = document.querySelectorAll("table, [data-grid-genie-fake-table='true']");
   tables.forEach((table) => {
     const wrapper = table.closest(".ext-table-wrapper");
     if (wrapper) {
       wrapper.replaceWith(table);
     }
     table.removeAttribute("data-csv-button-attached");
+    table.removeAttribute("data-csv-drop-enabled");
+    table.removeAttribute("data-grid-genie-fake-table");
   });
 
   const toasts = document.querySelectorAll("#csv-upload-toast");
@@ -802,6 +1653,16 @@ if (typeof module !== 'undefined' && module.exports) {
     formatAsTSV,
     setInputValue,
     setTextareaValue,
+    parseGridColumnCount,
+    getFakeTableStructure,
+    detectFakeTables,
+    findTables,
+    findTableFromElement,
+    exportTableFromContextMenu,
+    attachCSVDownloadButtons,
+    enableCSVDropOnTable,
+    populateTableWithData,
+    deactivateTables,
     ...compareExports,
     ...jsonCompareExports
   };
