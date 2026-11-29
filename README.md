@@ -12,6 +12,7 @@ It works with many form-based tables and sensitive datasets, making repetitive d
 ## 🚀 Features
 
 - ✅ One-click **CSV, JSON**, and **TSV (Copy)** download of HTML tables
+- ✅ **Right-Click Context Menu**: right-click directly on any table and choose **Grid Genie > Export this table as CSV** to export that specific table immediately without opening the popup
 - ✅ Native **Google Sheets** support: instantly export any Google Sheet to JSON!
 - ✅ Drag-and-drop **CSV & JSON** upload into editable table forms
 - ✅ **Secure Two-CSV Comparison** directly inside the extension popup via drag-and-drop or clipboard paste
@@ -131,6 +132,7 @@ Grid Genie does **not collect, transmit, or store any data**.
 | Permission       | Reason                                                                 |
 |------------------|------------------------------------------------------------------------|
 | `activeTab`      | Needed to access and modify the content of the current active page     |
+| `contextMenus`   | Registers the right-click "Grid Genie > Export this table as CSV" menu |
 | `<all_urls>`     | Required to run on any webpage where tables might be edited or viewed  |
 
 > 💡 Grid Genie does **not** use any `remote code`, or external APIs.
