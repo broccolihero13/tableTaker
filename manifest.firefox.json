@@ -1,11 +1,17 @@
 {
   "manifest_version": 3,
   "name": "Grid Genie",
-  "version": "2.3",
+  "version": "2.4",
   "description": "Download or populate HTML tables & Google Sheets as CSV/JSON, and securely compare CSV & JSON files locally.",
   "permissions": [
-    "activeTab"
+    "activeTab",
+    "contextMenus"
   ],
+  "background": {
+    "scripts": [
+      "js/background.js"
+    ]
+  },
   "host_permissions": [
     "<all_urls>"
   ],
