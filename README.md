@@ -3,7 +3,7 @@
 [![Available in the Chrome Web Store](https://img.shields.io/chrome-web-store/v/oknhgchlehbbfohkgiijgdhefjeilipl.svg)](https://chrome.google.com/webstore/detail/oknhgchlehbbfohkgiijgdhefjeilipl)
 [![Available for Firefox](https://img.shields.io/amo/v/grid-genie.svg)](https://addons.mozilla.org/en-US/firefox/addon/grid-genie/)
 
-Grid Genie allows you to **download any table on the page as a CSV/JSON**, **upload a CSV/JSON to populate table forms**, and **securely compare CSV & JSON files locally**.
+Grid Genie allows you to **download any table on the page as a CSV/JSON**, **export lists, dropdowns, radio, and checkbox options**, **upload a CSV/JSON to populate table forms**, and **securely compare CSV & JSON files locally**.
 
 It works with many form-based tables and sensitive datasets, making repetitive data entry and CSV/JSON diffing faster and less error-prone.
 
@@ -12,7 +12,9 @@ It works with many form-based tables and sensitive datasets, making repetitive d
 ## 🚀 Features
 
 - ✅ One-click **CSV, JSON**, and **TSV (Copy)** download of HTML tables
-- ✅ **Right-Click Context Menu**: right-click directly on any table and choose **Grid Genie > Export this table as CSV** to export that specific table immediately without opening the popup
+- ✅ **Right-Click Context Menu**:
+  - **Grid Genie > Export this table as CSV**: right-click directly on any table to export that specific table immediately without opening the popup
+  - **Grid Genie > Export list / options...**: right-click any list (`<ul>`, `<ol>`, `<dl>`, `role="list"`), dropdown (`<select>`, `<datalist>`, ARIA `combobox`/`listbox`/`menu`), or radio/checkbox group to export its options as **CSV** or **JSON** with a custom column header / JSON key, optional option values & selected state, live preview, and clipboard copy
 - ✅ Native **Google Sheets** support: instantly export any Google Sheet to JSON!
 - ✅ Drag-and-drop **CSV & JSON** upload into editable table forms
 - ✅ **Secure Two-CSV Comparison** directly inside the extension popup via drag-and-drop or clipboard paste
@@ -93,10 +95,10 @@ Grid Genie uses **Jest** for unit testing to ensure CSV/JSON comparison, multi-c
 ```
 📁 src/
   ├── 📁 js/
-  │   ├── content.js         ← Page table extraction, formatters, and DOM injection
+  │   ├── content.js         ← Page table & list/option extraction, formatters, and DOM injection
   │   ├── csvCompare.js      ← Secure CSV parser, multi-column sorter, and diff engine
   │   ├── jsonCompare.js     ← Deep JSON comparison & line-by-line multiline string diff engine
-  │   └── background.js      ← Extension service worker
+  │   └── background.js      ← Extension service worker & right-click context menus
   ├── 📁 css/
   │   └── add.css            ← Styling for in-page table buttons and modals
   ├── 📁 images/
@@ -105,7 +107,9 @@ Grid Genie uses **Jest** for unit testing to ensure CSV/JSON comparison, multi-c
   ├── popup.css              ← Modern dark-theme popup stylesheet
   └── popup.js               ← Popup controller & XSS-safe diff renderer
 📁 tests/
+  ├── background.test.js     ← Unit tests for context menu registration & message routing
   ├── content.test.js        ← Unit tests for DOM table extraction & formatters
+  ├── listExport.test.js     ← Unit tests for list, dropdown, radio & checkbox detection/export
   ├── csvCompare.test.js     ← Unit & security tests for CSV compare, sorting, and formula protection
   └── jsonCompare.test.js    ← Unit & security tests for deep JSON compare & multiline string diffs
 📁 scripts/
@@ -132,7 +136,7 @@ Grid Genie does **not collect, transmit, or store any data**.
 | Permission       | Reason                                                                 |
 |------------------|------------------------------------------------------------------------|
 | `activeTab`      | Needed to access and modify the content of the current active page     |
-| `contextMenus`   | Registers the right-click "Grid Genie > Export this table as CSV" menu |
+| `contextMenus`   | Registers the right-click "Grid Genie" menu for table CSV and list/options export |
 | `<all_urls>`     | Required to run on any webpage where tables might be edited or viewed  |
 
 > 💡 Grid Genie does **not** use any `remote code`, or external APIs.

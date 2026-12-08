@@ -1,5 +1,6 @@
 const CONTEXT_MENU_ROOT_ID = "grid-genie-menu";
 const CONTEXT_MENU_EXPORT_CSV_ID = "grid-genie-export-table-csv";
+const CONTEXT_MENU_EXPORT_LIST_ID = "grid-genie-export-list-options";
 
 /**
  * Returns the active WebExtension API object.
@@ -43,13 +44,21 @@ function createContextMenus() {
       title: "Export this table as CSV",
       contexts: ["all"],
     };
+    const listChildProps = {
+      id: CONTEXT_MENU_EXPORT_LIST_ID,
+      parentId: CONTEXT_MENU_ROOT_ID,
+      title: "Export list / options...",
+      contexts: ["all"],
+    };
 
     if (isCallbackApi) {
       api.contextMenus.create(rootProps, swallowRuntimeError);
       api.contextMenus.create(childProps, swallowRuntimeError);
+      api.contextMenus.create(listChildProps, swallowRuntimeError);
     } else {
       Promise.resolve(api.contextMenus.create(rootProps)).catch(() => {});
       Promise.resolve(api.contextMenus.create(childProps)).catch(() => {});
+      Promise.resolve(api.contextMenus.create(listChildProps)).catch(() => {});
     }
   };
 
@@ -77,15 +86,25 @@ function createContextMenus() {
  */
 function handleContextMenuClick(info, tab) {
   const api = getExtensionApi();
-  if (!api || !api.tabs || !info || info.menuItemId !== CONTEXT_MENU_EXPORT_CSV_ID) {
+  if (!api || !api.tabs || !info) {
     return;
   }
+
+  let action = null;
+  if (info.menuItemId === CONTEXT_MENU_EXPORT_CSV_ID) {
+    action = "exportContextMenuTable";
+  } else if (info.menuItemId === CONTEXT_MENU_EXPORT_LIST_ID) {
+    action = "exportContextMenuList";
+  } else {
+    return;
+  }
+
   if (!tab || tab.id === undefined || tab.id === null) {
     return;
   }
 
   const isCallbackApi = typeof chrome !== "undefined" && api === chrome;
-  const message = { action: "exportContextMenuTable" };
+  const message = { action };
   const options = typeof info.frameId === "number" ? { frameId: info.frameId } : undefined;
 
   if (isCallbackApi) {
@@ -142,6 +161,7 @@ if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     CONTEXT_MENU_ROOT_ID,
     CONTEXT_MENU_EXPORT_CSV_ID,
+    CONTEXT_MENU_EXPORT_LIST_ID,
     createContextMenus,
     handleContextMenuClick,
     registerBackgroundListeners,
