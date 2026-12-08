@@ -63,6 +63,11 @@ browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (typeof sendResponse === "function") {
       sendResponse({ exported });
     }
+  } else if (message.action === "exportContextMenuList") {
+    const opened = openListExportFromContextMenu();
+    if (typeof sendResponse === "function") {
+      sendResponse({ opened });
+    }
   }
 });
 
@@ -101,6 +106,7 @@ const isElementHidden = (el) => {
     el.id === "grid-genie-banner" ||
     el.id === "jsonDownloadModal" ||
     el.id === "csvUploadModal" ||
+    el.id === "listExportModal" ||
     el.id === "csv-upload-toast"
   ) {
     return true;
@@ -1594,6 +1600,951 @@ const exportTableFromContextMenu = (targetArg = lastContextMenuTarget) => {
   }
 };
 
+/* ==========================================================================
+   List, Dropdown, Radio & Checkbox Detection + Export Modal
+   ========================================================================== */
+
+const normalizeOptionText = (text) =>
+  String(text || "")
+    .replace(/\s+/g, " ")
+    .trim();
+
+const getCleanElementText = (el, { excludeSelectors = null } = {}) => {
+  if (!el) return "";
+  const parts = [];
+  const walk = (node) => {
+    if (!node) return;
+    if (node.nodeType === 3) {
+      parts.push(node.nodeValue || "");
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    if (IGNORE_TAGS.has(node.tagName)) return;
+    if (node !== el && excludeSelectors && typeof node.matches === "function" && node.matches(excludeSelectors)) {
+      return;
+    }
+    if (node !== el && isElementHidden(node)) return;
+    for (const child of node.childNodes) {
+      walk(child);
+    }
+  };
+  walk(el);
+  return normalizeOptionText(parts.join(" "));
+};
+
+const getAriaLabelledByText = (el) => {
+  if (!el || typeof el.getAttribute !== "function" || typeof document === "undefined") return "";
+  const ids = (el.getAttribute("aria-labelledby") || "").trim();
+  if (!ids) return "";
+  const texts = ids
+    .split(/\s+/)
+    .map((id) => document.getElementById(id))
+    .filter(Boolean)
+    .map((ref) => getCleanElementText(ref))
+    .filter(Boolean);
+  return normalizeOptionText(texts.join(" "));
+};
+
+const findLabelForControl = (control) => {
+  if (!control || typeof document === "undefined") return null;
+  if (control.id) {
+    const labels = document.querySelectorAll("label[for]");
+    for (const lbl of labels) {
+      if (lbl.getAttribute("for") === control.id) {
+        return lbl;
+      }
+    }
+  }
+  return typeof control.closest === "function" ? control.closest("label") : null;
+};
+
+const getControlLabelText = (control) => {
+  if (!control) return "";
+  const ariaLabel = normalizeOptionText(control.getAttribute && control.getAttribute("aria-label"));
+  if (ariaLabel) return ariaLabel;
+
+  const labelledBy = getAriaLabelledByText(control);
+  if (labelledBy) return labelledBy;
+
+  const labelEl = findLabelForControl(control);
+  if (labelEl) {
+    const text = getCleanElementText(labelEl, {
+      excludeSelectors: "select, input, textarea, button, ul, ol",
+    });
+    if (text) return text;
+  }
+
+  // Fallback to adjacent non-empty text node (common for bare radio/checkbox inputs)
+  if (control.nextSibling && control.nextSibling.nodeType === 3) {
+    const siblingText = normalizeOptionText(control.nextSibling.nodeValue);
+    if (siblingText) return siblingText;
+  }
+  if (
+    control.nextElementSibling &&
+    !["INPUT", "SELECT", "TEXTAREA", "UL", "OL"].includes(control.nextElementSibling.tagName)
+  ) {
+    const nextElText = getCleanElementText(control.nextElementSibling, {
+      excludeSelectors: "input, select, textarea",
+    });
+    if (nextElText) return nextElText;
+  }
+
+  return "";
+};
+
+const cleanHeaderCandidate = (text) =>
+  normalizeOptionText(text).replace(/[:*\u2022]+$/g, "").trim();
+
+const inferContainerHeader = (container, fallback = "Item", controlEl = null) => {
+  const candidates = [];
+
+  if (controlEl) {
+    candidates.push(getControlLabelText(controlEl));
+  }
+
+  if (container && container.nodeType === 1) {
+    candidates.push(container.getAttribute("aria-label"));
+    candidates.push(getAriaLabelledByText(container));
+
+    const fieldset =
+      container.tagName === "FIELDSET"
+        ? container
+        : typeof container.closest === "function"
+        ? container.closest("fieldset")
+        : null;
+    if (fieldset) {
+      const legend = fieldset.querySelector(":scope > legend") || fieldset.querySelector("legend");
+      if (legend) candidates.push(getCleanElementText(legend));
+    }
+
+    // Check immediately preceding heading or label sibling
+    let prev = container.previousElementSibling;
+    if (prev && /^H[1-6]$|^LABEL$|^LEGEND$/.test(prev.tagName)) {
+      candidates.push(getCleanElementText(prev, { excludeSelectors: "input, select, textarea" }));
+    }
+
+    if (controlEl) {
+      candidates.push(controlEl.getAttribute("name"));
+      candidates.push(controlEl.getAttribute("id"));
+    }
+    candidates.push(container.getAttribute("name"));
+    candidates.push(container.getAttribute("id"));
+  }
+
+  for (const raw of candidates) {
+    const cleaned = cleanHeaderCandidate(raw);
+    if (cleaned) return cleaned;
+  }
+  return fallback;
+};
+
+const extractSelectOptions = (selectEl) => {
+  const optionNodes = Array.from(selectEl.options || selectEl.querySelectorAll("option"));
+  const items = [];
+  for (const opt of optionNodes) {
+    const label = normalizeOptionText(opt.textContent || opt.label || "");
+    const value = opt.value !== undefined && opt.value !== null ? String(opt.value) : "";
+    if (!label && !value) continue;
+    items.push({
+      label: label || value,
+      value,
+      selected: Boolean(opt.selected),
+    });
+  }
+  const hasDistinctValues = items.some((it) => it.value !== "" && it.value !== it.label);
+  return {
+    kind: "select",
+    kindLabel: "Dropdown",
+    defaultHeader: inferContainerHeader(selectEl, "Option", selectEl),
+    valueHeader: "value",
+    hasDistinctValues,
+    hasSelectionState: true,
+    items,
+    element: selectEl,
+  };
+};
+
+const extractDatalistOptions = (inputEl, datalistEl) => {
+  const optionNodes = Array.from(datalistEl.querySelectorAll("option"));
+  const items = [];
+  for (const opt of optionNodes) {
+    const rawValue = opt.getAttribute("value") !== null ? String(opt.getAttribute("value")) : "";
+    const rawLabel = normalizeOptionText(opt.textContent || opt.getAttribute("label") || "");
+    const label = rawLabel || rawValue;
+    const value = rawValue || rawLabel;
+    if (!label && !value) continue;
+    items.push({
+      label,
+      value,
+      selected: Boolean(inputEl && inputEl.value && (inputEl.value === value || inputEl.value === label)),
+    });
+  }
+  const hasDistinctValues = items.some((it) => it.value !== "" && it.value !== it.label);
+  return {
+    kind: "datalist",
+    kindLabel: "Datalist",
+    defaultHeader: inferContainerHeader(inputEl || datalistEl, "Option", inputEl),
+    valueHeader: "value",
+    hasDistinctValues,
+    hasSelectionState: false,
+    items,
+    element: datalistEl,
+  };
+};
+
+const findGroupContainerForInputs = (inputEl, selector, maxDepth = 4) => {
+  const semantic =
+    typeof inputEl.closest === "function"
+      ? inputEl.closest('fieldset, [role="radiogroup"], [role="group"], ul, ol')
+      : null;
+  if (semantic && semantic.querySelectorAll(selector).length >= 1) {
+    return semantic;
+  }
+
+  let cursor = inputEl.parentElement;
+  let depth = 0;
+  while (cursor && cursor !== document.body && cursor !== document.documentElement && depth < maxDepth) {
+    if (cursor.querySelectorAll(selector).length >= 2) {
+      return cursor;
+    }
+    if (cursor.tagName === "FORM" || cursor.tagName === "MAIN") break;
+    cursor = cursor.parentElement;
+    depth++;
+  }
+  return inputEl.parentElement || inputEl;
+};
+
+const extractNativeChoiceGroup = (inputs, kind, containerEl, fallbackName = null) => {
+  const isRadio = kind === "radio";
+  const items = [];
+  for (const input of inputs) {
+    if (isElementHidden(input)) continue;
+    const hasExplicitValue = input.hasAttribute("value");
+    const rawValue = hasExplicitValue ? String(input.getAttribute("value") || "") : "";
+    const label = getControlLabelText(input) || rawValue || (isRadio ? "Radio" : "Checkbox");
+    items.push({
+      label,
+      value: rawValue,
+      selected: Boolean(input.checked),
+    });
+  }
+
+  const hasDistinctValues = items.some((it) => it.value !== "" && it.value !== it.label);
+  let defaultHeader = inferContainerHeader(containerEl, isRadio ? "Option" : "Options");
+  if (defaultHeader === (isRadio ? "Option" : "Options") && fallbackName) {
+    defaultHeader = cleanHeaderCandidate(fallbackName) || defaultHeader;
+  }
+
+  return {
+    kind,
+    kindLabel: isRadio ? "Radio Group" : "Checkbox Group",
+    defaultHeader,
+    valueHeader: "value",
+    hasDistinctValues,
+    hasSelectionState: true,
+    items,
+    element: containerEl,
+  };
+};
+
+const extractNativeRadioGroup = (radioEl) => {
+  let radios = [];
+  let containerEl = null;
+
+  if (radioEl.name) {
+    const scope = radioEl.form || document;
+    radios = Array.from(scope.querySelectorAll('input[type="radio"]')).filter(
+      (el) => el.name === radioEl.name
+    );
+    containerEl =
+      (typeof radioEl.closest === "function" &&
+        radioEl.closest('fieldset, [role="radiogroup"], [role="group"], ul, ol')) ||
+      radioEl.parentElement ||
+      radioEl;
+  } else {
+    containerEl = findGroupContainerForInputs(radioEl, 'input[type="radio"]');
+    radios = Array.from(containerEl.querySelectorAll('input[type="radio"]'));
+  }
+
+  if (radios.length === 0) radios = [radioEl];
+  return extractNativeChoiceGroup(radios, "radio", containerEl, radioEl.name);
+};
+
+const extractNativeCheckboxGroup = (checkboxEl) => {
+  let checkboxes = [];
+  let containerEl = null;
+
+  if (checkboxEl.name) {
+    const scope = checkboxEl.form || document;
+    const byName = Array.from(scope.querySelectorAll('input[type="checkbox"]')).filter(
+      (el) => el.name === checkboxEl.name
+    );
+    if (byName.length >= 2) {
+      checkboxes = byName;
+      containerEl =
+        (typeof checkboxEl.closest === "function" &&
+          checkboxEl.closest('fieldset, [role="group"], ul, ol')) ||
+        checkboxEl.parentElement ||
+        checkboxEl;
+    }
+  }
+
+  if (checkboxes.length === 0) {
+    containerEl = findGroupContainerForInputs(checkboxEl, 'input[type="checkbox"]');
+    checkboxes = Array.from(containerEl.querySelectorAll('input[type="checkbox"]'));
+  }
+
+  if (checkboxes.length === 0) checkboxes = [checkboxEl];
+  return extractNativeChoiceGroup(checkboxes, "checkbox", containerEl, checkboxEl.name);
+};
+
+const extractAriaChoiceGroup = (containerEl, roleSelector, kind, kindLabel) => {
+  const nodes = Array.from(containerEl.querySelectorAll(roleSelector)).filter((el) => !isElementHidden(el));
+  const items = [];
+  for (const node of nodes) {
+    const label =
+      getCleanElementText(node) || normalizeOptionText(node.getAttribute("aria-label") || "");
+    const rawValue =
+      node.getAttribute("data-value") ??
+      (node.hasAttribute("value") ? node.getAttribute("value") : "") ??
+      "";
+    if (!label && !rawValue) continue;
+    items.push({
+      label: label || rawValue,
+      value: String(rawValue),
+      selected: node.getAttribute("aria-checked") === "true",
+    });
+  }
+  const hasDistinctValues = items.some((it) => it.value !== "" && it.value !== it.label);
+  return {
+    kind,
+    kindLabel,
+    defaultHeader: inferContainerHeader(containerEl, "Option"),
+    valueHeader: "value",
+    hasDistinctValues,
+    hasSelectionState: true,
+    items,
+    element: containerEl,
+  };
+};
+
+const extractAriaOptionsContainer = (containerEl, kind, { includeHidden = false, controlEl = null } = {}) => {
+  const selector =
+    kind === "listbox"
+      ? '[role="option"]'
+      : '[role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"]';
+  let nodes = Array.from(containerEl.querySelectorAll(selector));
+  if (!includeHidden) {
+    nodes = nodes.filter((el) => !isElementHidden(el));
+  }
+
+  const items = [];
+  let sawSelectionAttr = false;
+  for (const node of nodes) {
+    const label =
+      normalizeOptionText(node.getAttribute("aria-label") || "") ||
+      (includeHidden ? normalizeOptionText(node.textContent || "") : getCleanElementText(node));
+    const rawValue =
+      node.getAttribute("data-value") ??
+      (node.hasAttribute("value") ? node.getAttribute("value") : "") ??
+      "";
+    if (!label && !rawValue) continue;
+
+    const ariaSelected = node.getAttribute("aria-selected");
+    const ariaChecked = node.getAttribute("aria-checked");
+    if (ariaSelected !== null || ariaChecked !== null) {
+      sawSelectionAttr = true;
+    }
+
+    items.push({
+      label: label || rawValue,
+      value: String(rawValue),
+      selected: ariaSelected === "true" || ariaChecked === "true",
+    });
+  }
+
+  const hasDistinctValues = items.some((it) => it.value !== "" && it.value !== it.label);
+  return {
+    kind,
+    kindLabel: kind === "listbox" ? "Dropdown" : "Menu",
+    defaultHeader: inferContainerHeader(controlEl || containerEl, "Option", controlEl),
+    valueHeader: "value",
+    hasDistinctValues,
+    hasSelectionState: sawSelectionAttr,
+    items,
+    element: containerEl,
+  };
+};
+
+const extractDefinitionList = (dlEl) => {
+  const items = [];
+  const children = [];
+  for (const child of Array.from(dlEl.children)) {
+    if (isElementHidden(child)) continue;
+    if (child.tagName === "DIV") {
+      for (const grand of Array.from(child.children)) {
+        if (!isElementHidden(grand)) children.push(grand);
+      }
+    } else {
+      children.push(child);
+    }
+  }
+
+  let currentItem = null;
+  for (const child of children) {
+    if (child.tagName === "DT") {
+      const term = getCleanElementText(child);
+      currentItem = { label: term, value: "", selected: false };
+      if (term) items.push(currentItem);
+    } else if (child.tagName === "DD") {
+      const def = getCleanElementText(child);
+      if (currentItem) {
+        currentItem.value = currentItem.value ? `${currentItem.value}; ${def}` : def;
+      } else if (def) {
+        items.push({ label: def, value: "", selected: false });
+      }
+    }
+  }
+
+  const hasDistinctValues = items.some((it) => it.value !== "");
+  return {
+    kind: "dl",
+    kindLabel: "Definition List",
+    defaultHeader: inferContainerHeader(dlEl, "Term"),
+    valueHeader: "Definition",
+    hasDistinctValues,
+    hasSelectionState: false,
+    items,
+    element: dlEl,
+  };
+};
+
+const extractHtmlList = (listEl, { includeHidden = false } = {}) => {
+  const isAriaList = (listEl.getAttribute("role") || "").toLowerCase() === "list";
+  let itemEls = [];
+  if (isAriaList) {
+    itemEls = Array.from(listEl.querySelectorAll('[role="listitem"]')).filter(
+      (el) => el.closest('[role="list"]') === listEl && (includeHidden || !isElementHidden(el))
+    );
+  } else {
+    itemEls = Array.from(listEl.children).filter(
+      (child) => child.tagName === "LI" && (includeHidden || !isElementHidden(child))
+    );
+  }
+
+  // If the list is primarily a list of radio buttons or checkboxes, treat it as a choice group
+  const radios = itemEls
+    .map((li) => li.querySelector('input[type="radio"]'))
+    .filter(Boolean);
+  if (itemEls.length > 0 && radios.length >= Math.ceil(itemEls.length / 2)) {
+    return extractNativeChoiceGroup(radios, "radio", listEl, radios[0].name);
+  }
+
+  const checkboxes = itemEls
+    .map((li) => li.querySelector('input[type="checkbox"]'))
+    .filter(Boolean);
+  if (itemEls.length > 0 && checkboxes.length >= Math.ceil(itemEls.length / 2)) {
+    return extractNativeChoiceGroup(checkboxes, "checkbox", listEl, checkboxes[0].name);
+  }
+
+  const items = [];
+  for (const li of itemEls) {
+    const text = includeHidden
+      ? normalizeOptionText(li.textContent || "")
+      : getCleanElementText(li, { excludeSelectors: "ul, ol" });
+    if (!text) continue;
+    items.push({ label: text, value: "", selected: false });
+  }
+
+  return {
+    kind: "list",
+    kindLabel: "List",
+    defaultHeader: inferContainerHeader(listEl, "Item"),
+    valueHeader: "value",
+    hasDistinctValues: false,
+    hasSelectionState: false,
+    items,
+    element: listEl,
+  };
+};
+
+/**
+ * Resolves a list, dropdown, datalist, radio group, or checkbox group from a DOM target
+ * (typically `lastContextMenuTarget` from a right-click event).
+ */
+const extractListOrOptionsFromElement = (target) => {
+  if (!target) return null;
+  let el = target.nodeType === 1 ? target : target.parentElement;
+  if (!el || typeof el.closest !== "function") return null;
+
+  // Ignore Grid Genie's own UI elements
+  if (
+    el.closest(
+      "#listExportModal, #jsonDownloadModal, #csvUploadModal, #grid-genie-banner, .csv-download-button, .csv-upload-button"
+    )
+  ) {
+    return null;
+  }
+
+  // If user right-clicked a <label>, resolve its associated form control if present
+  const labelEl = el.closest("label");
+  if (labelEl) {
+    let associated = labelEl.control || null;
+    if (!associated && labelEl.htmlFor && typeof document !== "undefined") {
+      associated = document.getElementById(labelEl.htmlFor);
+    }
+    if (!associated) {
+      associated = labelEl.querySelector(
+        'select, input[type="radio"], input[type="checkbox"], input[list]'
+      );
+    }
+    if (associated) {
+      el = associated;
+    }
+  }
+
+  // 1. Native <select>
+  const selectEl = el.closest("select");
+  if (selectEl && !isElementHidden(selectEl)) {
+    return extractSelectOptions(selectEl);
+  }
+
+  // 2. Native <input list="..."> with <datalist>
+  const inputWithList = el.closest("input[list]");
+  if (inputWithList && typeof document !== "undefined") {
+    const datalistId = inputWithList.getAttribute("list");
+    const datalistEl = datalistId ? document.getElementById(datalistId) : null;
+    if (datalistEl && datalistEl.tagName === "DATALIST") {
+      return extractDatalistOptions(inputWithList, datalistEl);
+    }
+  }
+
+  // 3. Native radio or ARIA radiogroup/radio
+  const nativeRadio = el.closest('input[type="radio"]');
+  if (nativeRadio) {
+    return extractNativeRadioGroup(nativeRadio);
+  }
+  const ariaRadioGroup = el.closest('[role="radiogroup"]');
+  if (ariaRadioGroup && !isElementHidden(ariaRadioGroup)) {
+    return extractAriaChoiceGroup(ariaRadioGroup, '[role="radio"]', "radio", "Radio Group");
+  }
+  const ariaRadio = el.closest('[role="radio"]');
+  if (ariaRadio) {
+    const groupContainer = findGroupContainerForInputs(ariaRadio, '[role="radio"]');
+    return extractAriaChoiceGroup(groupContainer, '[role="radio"]', "radio", "Radio Group");
+  }
+
+  // 4. Native checkbox or ARIA checkbox
+  const nativeCheckbox = el.closest('input[type="checkbox"]');
+  if (nativeCheckbox) {
+    return extractNativeCheckboxGroup(nativeCheckbox);
+  }
+  const ariaCheckbox = el.closest('[role="checkbox"]');
+  if (ariaCheckbox) {
+    const groupContainer = findGroupContainerForInputs(ariaCheckbox, '[role="checkbox"]');
+    return extractAriaChoiceGroup(groupContainer, '[role="checkbox"]', "checkbox", "Checkbox Group");
+  }
+
+  // 5. ARIA combobox (supports collapsed/hidden popup listbox via aria-controls / aria-owns)
+  const combobox = el.closest('[role="combobox"]');
+  if (combobox && typeof document !== "undefined") {
+    const innerSelect = combobox.querySelector("select");
+    if (innerSelect) {
+      return extractSelectOptions(innerSelect);
+    }
+    const controlledIds = (
+      combobox.getAttribute("aria-controls") ||
+      combobox.getAttribute("aria-owns") ||
+      ""
+    )
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean);
+    for (const id of controlledIds) {
+      const popup = document.getElementById(id);
+      if (!popup) continue;
+      if (popup.querySelector('[role="option"]')) {
+        return extractAriaOptionsContainer(popup, "listbox", {
+          includeHidden: true,
+          controlEl: combobox,
+        });
+      }
+      if (popup.tagName === "UL" || popup.tagName === "OL") {
+        const res = extractHtmlList(popup, { includeHidden: true });
+        res.kindLabel = "Dropdown";
+        res.defaultHeader = inferContainerHeader(combobox, "Option", combobox);
+        return res;
+      }
+    }
+  }
+
+  // 6. ARIA listbox / menu
+  const listbox = el.closest('[role="listbox"]');
+  if (listbox && !isElementHidden(listbox)) {
+    return extractAriaOptionsContainer(listbox, "listbox");
+  }
+  const menu = el.closest('[role="menu"], [role="menubar"]');
+  if (menu && !isElementHidden(menu)) {
+    return extractAriaOptionsContainer(menu, "menu");
+  }
+
+  // 7. Definition list <dl>
+  const dlEl = el.closest("dl");
+  if (dlEl && !isElementHidden(dlEl)) {
+    return extractDefinitionList(dlEl);
+  }
+
+  // 8. Native <ul> / <ol> or ARIA [role="list"]
+  const htmlList = el.closest('ul, ol, [role="list"]');
+  if (htmlList && !isElementHidden(htmlList)) {
+    return extractHtmlList(htmlList);
+  }
+
+  // 9. Fieldset or role="group" containing radios/checkboxes (if user clicked whitespace inside the group)
+  const groupBox = el.closest('fieldset, [role="group"]');
+  if (groupBox && !isElementHidden(groupBox)) {
+    const radios = Array.from(groupBox.querySelectorAll('input[type="radio"]'));
+    if (radios.length > 0) {
+      return extractNativeChoiceGroup(radios, "radio", groupBox, radios[0].name);
+    }
+    const checkboxes = Array.from(groupBox.querySelectorAll('input[type="checkbox"]'));
+    if (checkboxes.length > 0) {
+      return extractNativeChoiceGroup(checkboxes, "checkbox", groupBox, checkboxes[0].name);
+    }
+  }
+
+  return null;
+};
+
+const formatListExport = (items, options = {}) => {
+  const {
+    format = "csv",
+    header = "Item",
+    includeValue = false,
+    includeSelected = false,
+    jsonStyle = "arrayOfObjects",
+    valueHeader = "value",
+  } = options;
+
+  const cleanHeader = String(header || "").trim();
+  const cleanValueHeader = String(valueHeader || "value").trim() || "value";
+  const safeItems = Array.isArray(items) ? items : [];
+
+  if (format === "csv") {
+    const rows = [];
+    if (cleanHeader) {
+      const headerRow = [cleanHeader];
+      if (includeValue) headerRow.push(cleanValueHeader);
+      if (includeSelected) headerRow.push("selected");
+      rows.push(headerRow);
+    }
+    for (const item of safeItems) {
+      const row = [item.label ?? ""];
+      if (includeValue) row.push(item.value ?? "");
+      if (includeSelected) row.push(item.selected ? "true" : "false");
+      rows.push(row);
+    }
+    return formatAsCSV(rows);
+  }
+
+  // JSON formatting
+  const hasExtraFields = Boolean(includeValue || includeSelected);
+  const keyName = cleanHeader || "item";
+  const buildObj = (item) => {
+    const obj = { [keyName]: item.label ?? "" };
+    if (includeValue) obj[cleanValueHeader] = item.value ?? "";
+    if (includeSelected) obj.selected = Boolean(item.selected);
+    return obj;
+  };
+
+  if (jsonStyle === "simpleArray") {
+    const payload = hasExtraFields
+      ? safeItems.map(buildObj)
+      : safeItems.map((it) => it.label ?? "");
+    return JSON.stringify(payload, null, 2);
+  }
+
+  if (jsonStyle === "keyedArray") {
+    const wrapperKey = cleanHeader || "items";
+    const listVal = hasExtraFields
+      ? safeItems.map(buildObj)
+      : safeItems.map((it) => it.label ?? "");
+    return JSON.stringify({ [wrapperKey]: listVal }, null, 2);
+  }
+
+  // Default: arrayOfObjects
+  return JSON.stringify(safeItems.map(buildObj), null, 2);
+};
+
+const makeListExportFilename = (header, ext) => {
+  const slug = String(header || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 40);
+  return `${slug || "list-export"}.${ext}`;
+};
+
+const createListExportModal = (detected) => {
+  const existingModal = document.getElementById("listExportModal");
+  if (existingModal) existingModal.remove();
+
+  const modal = document.createElement("div");
+  modal.id = "listExportModal";
+
+  safeSetHTML(
+    modal,
+    `
+    <div class="modal-content" role="dialog" aria-modal="true" aria-labelledby="list-export-title">
+      <div class="gg-list-modal-header">
+        <h2 id="list-export-title"></h2>
+        <span id="list-export-count" class="gg-list-count-badge"></span>
+      </div>
+
+      <div class="gg-list-field">
+        <span class="gg-list-label">Format</span>
+        <div class="gg-list-format-toggle">
+          <label class="gg-list-radio-pill">
+            <input type="radio" name="list-export-format" value="csv" checked />
+            <span>CSV</span>
+          </label>
+          <label class="gg-list-radio-pill">
+            <input type="radio" name="list-export-format" value="json" />
+            <span>JSON</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="gg-list-field">
+        <label for="list-export-header" class="gg-list-label" id="list-export-header-label">
+          Column Header
+        </label>
+        <input type="text" id="list-export-header" placeholder="Leave blank for no header" />
+      </div>
+
+      <div class="gg-list-field" id="list-export-json-style-wrap" style="display: none;">
+        <label for="list-export-json-style" class="gg-list-label">JSON Structure</label>
+        <select id="list-export-json-style">
+          <option value="arrayOfObjects">Array of Objects — [{"key": "val"}, ...]</option>
+          <option value="keyedArray">Keyed Array — {"key": ["val1", "val2"]}</option>
+          <option value="simpleArray">Simple Array — ["val1", "val2"]</option>
+        </select>
+      </div>
+
+      <div class="gg-list-extras" id="list-export-extras" style="display: none;">
+        <label class="gg-list-check" id="list-export-include-value-wrap" style="display: none;">
+          <input type="checkbox" id="list-export-include-value" />
+          <span id="list-export-include-value-label">Include option values</span>
+        </label>
+        <label class="gg-list-check" id="list-export-include-selected-wrap" style="display: none;">
+          <input type="checkbox" id="list-export-include-selected" />
+          <span>Include selected state</span>
+        </label>
+      </div>
+
+      <div class="gg-list-field">
+        <span class="gg-list-label">Preview</span>
+        <pre id="list-export-preview" class="gg-list-preview"></pre>
+      </div>
+
+      <div class="gg-list-actions">
+        <button type="button" id="list-export-cancel">Cancel</button>
+        <button type="button" id="list-export-copy">Copy</button>
+        <button type="button" id="list-export-download">Download</button>
+      </div>
+    </div>
+  `
+  );
+
+  document.body.appendChild(modal);
+
+  const titleEl = modal.querySelector("#list-export-title");
+  const countEl = modal.querySelector("#list-export-count");
+  const headerLabelEl = modal.querySelector("#list-export-header-label");
+  const headerInput = modal.querySelector("#list-export-header");
+  const jsonStyleWrap = modal.querySelector("#list-export-json-style-wrap");
+  const jsonStyleSelect = modal.querySelector("#list-export-json-style");
+  const extrasWrap = modal.querySelector("#list-export-extras");
+  const includeValWrap = modal.querySelector("#list-export-include-value-wrap");
+  const includeValLabel = modal.querySelector("#list-export-include-value-label");
+  const includeValCheckbox = modal.querySelector("#list-export-include-value");
+  const includeSelWrap = modal.querySelector("#list-export-include-selected-wrap");
+  const includeSelCheckbox = modal.querySelector("#list-export-include-selected");
+  const previewEl = modal.querySelector("#list-export-preview");
+  const formatRadios = modal.querySelectorAll('input[name="list-export-format"]');
+
+  titleEl.textContent = `Export ${detected.kindLabel}`;
+  countEl.textContent = `${detected.items.length} item${detected.items.length === 1 ? "" : "s"}`;
+  headerInput.value = detected.defaultHeader || "Item";
+
+  if (detected.hasDistinctValues || detected.hasSelectionState) {
+    extrasWrap.style.display = "block";
+  }
+  if (detected.hasDistinctValues) {
+    includeValWrap.style.display = "flex";
+    if (detected.kind === "dl") {
+      includeValLabel.textContent = "Include definitions";
+      includeValCheckbox.checked = true;
+    }
+  }
+  if (detected.hasSelectionState) {
+    includeSelWrap.style.display = "flex";
+  }
+
+  const getCurrentOptions = () => {
+    const checkedRadio = modal.querySelector('input[name="list-export-format"]:checked');
+    const format = checkedRadio ? checkedRadio.value : "csv";
+    return {
+      format,
+      header: headerInput.value,
+      includeValue: Boolean(detected.hasDistinctValues && includeValCheckbox.checked),
+      includeSelected: Boolean(detected.hasSelectionState && includeSelCheckbox.checked),
+      jsonStyle: jsonStyleSelect.value,
+      valueHeader: detected.valueHeader || "value",
+    };
+  };
+
+  const updateUI = () => {
+    const opts = getCurrentOptions();
+    const isJson = opts.format === "json";
+    jsonStyleWrap.style.display = isJson ? "block" : "none";
+    headerLabelEl.textContent = isJson ? "JSON Key" : "Column Header";
+
+    formatRadios.forEach((radio) => {
+      const pill = radio.closest(".gg-list-radio-pill");
+      if (pill) pill.classList.toggle("active", radio.checked);
+    });
+
+    const previewItems = detected.items.slice(0, 5);
+    let previewText = formatListExport(previewItems, opts);
+    if (detected.items.length > 5) {
+      previewText += `\n... (+${detected.items.length - 5} more)`;
+    }
+    previewEl.textContent = previewText;
+  };
+
+  formatRadios.forEach((r) => r.addEventListener("change", updateUI));
+  headerInput.addEventListener("input", updateUI);
+  jsonStyleSelect.addEventListener("change", updateUI);
+  includeValCheckbox.addEventListener("change", updateUI);
+  includeSelCheckbox.addEventListener("change", updateUI);
+
+  const closeModal = () => {
+    document.removeEventListener("keydown", onKeyDown);
+    if (typeof modal.close === "function" && modal.open) {
+      try {
+        modal.close();
+      } catch (_) {
+        // Ignore if not open as top-layer dialog
+      }
+    }
+    modal.remove();
+  };
+
+  const onKeyDown = (e) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeModal();
+    }
+  };
+  document.addEventListener("keydown", onKeyDown);
+
+  // Prevent host-page keyboard shortcuts, dropdown handlers, and focus traps
+  // from intercepting typing or stealing focus inside the export modal.
+  const stopHostBubble = (e) => {
+    if (e.type === "keydown" && e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeModal();
+      return;
+    }
+    e.stopPropagation();
+  };
+  ["keydown", "keypress", "keyup", "beforeinput", "input", "focusin", "mousedown", "pointerdown"].forEach(
+    (evtName) => {
+      modal.addEventListener(evtName, stopHostBubble);
+    }
+  );
+
+  modal.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (e.target === modal) {
+      closeModal();
+    }
+  });
+
+  modal.querySelector("#list-export-cancel").addEventListener("click", closeModal);
+
+  modal.querySelector("#list-export-copy").addEventListener("click", () => {
+    const opts = getCurrentOptions();
+    const output = formatListExport(detected.items, opts);
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      navigator.clipboard
+        .writeText(output)
+        .then(() => {
+          showBanner(`Copied ${detected.items.length} item(s) as ${opts.format.toUpperCase()}!`, "success");
+          closeModal();
+        })
+        .catch(() => {
+          showBanner("Failed to copy to clipboard.", "error");
+        });
+    } else {
+      showBanner("Clipboard API unavailable on this page.", "error");
+    }
+  });
+
+  modal.querySelector("#list-export-download").addEventListener("click", () => {
+    const opts = getCurrentOptions();
+    const output = formatListExport(detected.items, opts);
+    const isJson = opts.format === "json";
+    const mime = isJson ? "application/json;charset=utf-8;" : "text/csv;charset=utf-8;";
+    const filename = makeListExportFilename(opts.header, isJson ? "json" : "csv");
+    downloadBlob(output, mime, filename);
+    showBanner(
+      `Exported ${detected.items.length} item(s) as ${isJson ? "JSON" : "CSV"}!`,
+      "success"
+    );
+    closeModal();
+  });
+
+  headerInput.readOnly = false;
+  headerInput.disabled = false;
+
+  updateUI();
+  const focusHeaderInput = () => {
+    if (!document.contains(headerInput)) return;
+    headerInput.focus();
+    if (typeof headerInput.select === "function") {
+      headerInput.select();
+    }
+  };
+  focusHeaderInput();
+  // Re-focus after the browser finishes dismissing the native context menu
+  setTimeout(focusHeaderInput, 50);
+
+  return modal;
+};
+
+/**
+ * Opens the List / Options export modal for the element targeted by the most recent right-click.
+ */
+const openListExportFromContextMenu = (targetArg = lastContextMenuTarget) => {
+  if (!targetArg || (typeof document !== "undefined" && !document.contains(targetArg))) {
+    showBanner("No list, dropdown, or option group found at the clicked location.", "error");
+    return false;
+  }
+
+  const detected = extractListOrOptionsFromElement(targetArg);
+  if (!detected || !detected.items || detected.items.length === 0) {
+    showBanner("No list, dropdown, or option group found at the clicked location.", "error");
+    return false;
+  }
+
+  createListExportModal(detected);
+  return true;
+};
+
 const onTablesRendered = (cb, _attempts = 0) => {
   const tables = findTables();
   if (tables.length > 0) return cb(tables);
@@ -1659,6 +2610,11 @@ if (typeof module !== 'undefined' && module.exports) {
     findTables,
     findTableFromElement,
     exportTableFromContextMenu,
+    extractListOrOptionsFromElement,
+    formatListExport,
+    makeListExportFilename,
+    createListExportModal,
+    openListExportFromContextMenu,
     attachCSVDownloadButtons,
     enableCSVDropOnTable,
     populateTableWithData,

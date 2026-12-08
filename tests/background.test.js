@@ -60,6 +60,16 @@ describe('Background Context Menu Integration', () => {
       },
       expect.any(Function)
     );
+    expect(global.chrome.contextMenus.create).toHaveBeenNthCalledWith(
+      3,
+      {
+        id: bg.CONTEXT_MENU_EXPORT_LIST_ID,
+        parentId: bg.CONTEXT_MENU_ROOT_ID,
+        title: 'Export list / options...',
+        contexts: ['all'],
+      },
+      expect.any(Function)
+    );
 
     startupCb();
     expect(global.chrome.contextMenus.removeAll).toHaveBeenCalledTimes(2);
@@ -94,6 +104,18 @@ describe('Background Context Menu Integration', () => {
       42,
       { action: 'exportContextMenuTable' },
       { frameId: 3 },
+      expect.any(Function)
+    );
+
+    bg.handleContextMenuClick(
+      { menuItemId: bg.CONTEXT_MENU_EXPORT_LIST_ID, frameId: 5 },
+      { id: 42 }
+    );
+
+    expect(global.chrome.tabs.sendMessage).toHaveBeenCalledWith(
+      42,
+      { action: 'exportContextMenuList' },
+      { frameId: 5 },
       expect.any(Function)
     );
   });
@@ -144,7 +166,7 @@ describe('Background Context Menu Integration', () => {
     bg.createContextMenus();
     await Promise.resolve();
 
-    expect(global.browser.contextMenus.create).toHaveBeenCalledTimes(2);
+    expect(global.browser.contextMenus.create).toHaveBeenCalledTimes(3);
 
     bg.handleContextMenuClick(
       { menuItemId: bg.CONTEXT_MENU_EXPORT_CSV_ID },
